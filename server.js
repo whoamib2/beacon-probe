@@ -21,22 +21,23 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
-// src/server.ts
+// ../../beacon-probe/src/server.ts
 var import_node_http2 = __toESM(require("node:http"));
 var import_node_https2 = __toESM(require("node:https"));
 var import_node_crypto = __toESM(require("node:crypto"));
 
-// ../beacon-oci/downlog-work/src/server/checks.ts
+// src/server/checks.ts
 var import_node_http = __toESM(require("node:http"));
 var import_node_https = __toESM(require("node:https"));
 var import_node_net = __toESM(require("node:net"));
 var import_node_tls = __toESM(require("node:tls"));
 var import_node_dgram = __toESM(require("node:dgram"));
 var import_node_child_process = require("node:child_process");
+var import_node_dns = __toESM(require("node:dns"));
 var import_promises = require("node:dns/promises");
 var import_node_url = require("node:url");
 
-// ../beacon-oci/downlog-work/src/shared/logic.ts
+// src/shared/logic.ts
 function statusMatches(code, spec) {
   const raw = (spec ?? "").trim();
   const parts = (raw || "200-299").split(",").map((p) => p.trim()).filter(Boolean);
@@ -172,7 +173,7 @@ function vcardFn(vcardArray) {
   return null;
 }
 
-// ../beacon-oci/downlog-work/src/server/checks.ts
+// src/server/checks.ts
 var SAFE_HEADERS = [
   "server",
   "content-type",
@@ -194,7 +195,19 @@ var SAFE_HEADERS = [
   "x-vercel-id",
   "x-nf-request-id",
   "x-github-request-id",
-  "strict-transport-security"
+  "strict-transport-security",
+  "cf-mitigated",
+  "x-sucuri-id",
+  "x-iinfo",
+  "x-amzn-waf-action",
+  "x-datadome",
+  "x-cdn",
+  "ratelimit-limit",
+  "ratelimit-remaining",
+  "ratelimit-reset",
+  "x-ratelimit-limit",
+  "x-ratelimit-remaining",
+  "x-ratelimit-reset"
 ];
 var SECRET_KEYS = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[-_]?key|token|access[-_]?token|secret|password|passwd|pwd|auth|key|signature|sig)$/i;
 function safeHeaders(headers) {
@@ -310,15 +323,16 @@ async function httpProbe(target, timeoutMs, config) {
     base.keyword = config.keyword.slice(0, 200);
     base.keywordMode = config.keywordMode || "present";
   }
+  const retry = {};
   try {
-    const res = await requestFollowing(url, {
+    const res = await requestWithRetry(url, {
       method,
       headers,
       body: config.body,
       timeoutMs,
       followRedirects: config.followRedirects !== false,
       acceptSelfSigned: config.acceptSelfSigned === true
-    }, 0, trace);
+    }, trace, retry);
     const ms = Date.now() - started2;
     const code = res.statusCode;
     let error = null;
@@ -340,13 +354,20 @@ async function httpProbe(target, timeoutMs, config) {
       resolvedIp: trace.remoteAddress,
       finalUrl: redactUrl(trace.finalUrl),
       redirectCount: trace.redirectCount,
-      durationMs: ms
+      durationMs: ms,
+      ...retryDetails(retry)
     };
     if (!ok) {
       details.errorMessage = error;
       details.errorCode = keyword === "miss" ? "KEYWORD_MISMATCH" : `HTTP_${code}`;
       details.responseHeaders = safeHeaders(res.headers);
       details.bodySnippet = sanitizeSnippet(res.bodyText, 500);
+      const block = keyword === "miss" ? null : classifyProviderBlock(code, res.headers, res.bodyText);
+      if (block) {
+        details.blockReason = "Rate limiting or WAF blocked this checker (" + block.reason + ")";
+        if (block.strong) details.blockedByProvider = true;
+        else details.blockCandidate = true;
+      }
     }
     return {
       ok,
@@ -372,7 +393,8 @@ async function httpProbe(target, timeoutMs, config) {
       resolvedIp: trace.remoteAddress,
       finalUrl: redactUrl(trace.finalUrl),
       redirectCount: trace.redirectCount,
-      durationMs: ms
+      durationMs: ms,
+      ...retryDetails(retry)
     };
     if (isTlsError(described.errorCode, described.errorMessage)) {
       details.tlsError = described.errorMessage;
@@ -387,6 +409,110 @@ async function httpProbe(target, timeoutMs, config) {
       note: null,
       details
     };
+  }
+}
+function hdr(headers, name) {
+  if (!headers) return "";
+  const v = headers[name];
+  return v == null ? "" : Array.isArray(v) ? v.join(", ") : String(v);
+}
+function classifyProviderBlock(code, headers, bodyText) {
+  if (code === 429) return { strong: true, reason: "HTTP 429 Too Many Requests" };
+  if (code !== 403 && code !== 503 && code !== 401) return null;
+  const body = String(bodyText || "").slice(0, 2e4);
+  const server2 = hdr(headers, "server").toLowerCase();
+  const cf = server2.includes("cloudflare") || !!hdr(headers, "cf-ray");
+  if (hdr(headers, "cf-mitigated").toLowerCase() === "challenge") return { strong: true, reason: "Cloudflare challenge" };
+  if (cf && /just a moment|attention required|cf-browser-verification|challenge-platform|checking your browser|cf-chl-/i.test(body)) return { strong: true, reason: "Cloudflare challenge" };
+  if (hdr(headers, "x-amzn-waf-action") || /aws waf|awswaf/i.test(body) || /cloudfront/i.test(server2 + hdr(headers, "via")) && /request blocked|could not be satisfied/i.test(body) && /block/i.test(body)) return { strong: true, reason: "AWS WAF" };
+  if (hdr(headers, "x-iinfo") || /imperva|incapsula/i.test(hdr(headers, "x-cdn")) || /incapsula incident id|_incapsula_resource/i.test(body)) return { strong: true, reason: "Imperva / Incapsula" };
+  if (hdr(headers, "x-sucuri-id") || /sucuri website firewall|access denied - sucuri/i.test(body)) return { strong: true, reason: "Sucuri firewall" };
+  if (/akamai/i.test(server2) && /access denied|reference #/i.test(body)) return { strong: true, reason: "Akamai" };
+  if (/errors\.edgesuite\.net/i.test(body)) return { strong: true, reason: "Akamai" };
+  if (/px-captcha|perimeterx|press & hold|press &amp; hold/i.test(body) || /^x-px/m.test(Object.keys(headers || {}).join("\n"))) return { strong: true, reason: "PerimeterX" };
+  if (hdr(headers, "x-datadome") || /datadome|captcha-delivery\.com/i.test(body) || /datadome/i.test(hdr(headers, "set-cookie"))) return { strong: true, reason: "DataDome" };
+  if (/squarespace/i.test(server2) && /rate.?limit|too many requests|unusual traffic|automated|blocked/i.test(body)) return { strong: true, reason: "Squarespace" };
+  if (/too many requests|rate.?limit(ed|ing)?|unusual traffic|automated (requests|queries|access)|verify you are (a )?human|are you a robot|captcha|request blocked|you have been blocked/i.test(body)) return { strong: true, reason: "WAF / bot protection" };
+  if (code === 503 && hdr(headers, "retry-after")) return { strong: false, reason: "HTTP 503 with Retry-After" };
+  return null;
+}
+function isResetError(code, message) {
+  return String(code || "").toUpperCase() === "ECONNRESET" || /ECONNRESET|socket hang up/i.test(String(message || ""));
+}
+var hostResolverOverride = null;
+async function resolveAll(host) {
+  if (hostResolverOverride) return hostResolverOverride(host);
+  return import_node_dns.default.promises.lookup(host, { all: true });
+}
+function pinnedLookup(address, family) {
+  return (_host, options, cb) => {
+    const callback = typeof options === "function" ? options : cb;
+    const all = typeof options === "object" && options != null && options.all;
+    if (all) callback(null, [{ address, family }]);
+    else callback(null, address, family);
+  };
+}
+function lookupFor(url, pin) {
+  if (pin && pin.host === url.hostname) return pinnedLookup(pin.ip, pin.ip.includes(":") ? 6 : 4);
+  if (hostResolverOverride && !import_node_net.default.isIP(url.hostname)) {
+    const resolver = hostResolverOverride;
+    return (host, options, cb) => {
+      const callback = typeof options === "function" ? options : cb;
+      const all = typeof options === "object" && options != null && options.all;
+      resolver(host).then((list) => {
+        const first = list[0];
+        if (!first) return callback(Object.assign(new Error("ENOTFOUND " + host), { code: "ENOTFOUND" }));
+        if (all) callback(null, [first]);
+        else callback(null, first.address, first.family);
+      }, (err) => callback(err));
+    };
+  }
+  return void 0;
+}
+async function alternateIp(host, failedIp) {
+  if (!host || import_node_net.default.isIP(host)) return null;
+  try {
+    const list = await resolveAll(host);
+    const others = list.filter((a) => a.address !== failedIp);
+    others.sort((a, b) => (a.family === 4 ? 0 : 1) - (b.family === 4 ? 0 : 1));
+    return others[0]?.address ?? null;
+  } catch {
+    return null;
+  }
+}
+function retryDetails(info) {
+  if (!info.ip) return {};
+  return { retriedFromIp: info.fromIp ?? null, retryIp: info.ip, retryReason: info.reason ?? "ECONNRESET", ...info.ok ? {} : { retryError: info.error ?? null } };
+}
+async function requestWithRetry(url, ropts, trace, info) {
+  try {
+    return await requestFollowing(url, ropts, 0, trace);
+  } catch (err) {
+    const d = describeError(err);
+    if (!isResetError(d.errorCode, d.errorMessage)) throw err;
+    let failingHost = "";
+    try {
+      failingHost = new import_node_url.URL(trace.finalUrl).hostname;
+    } catch {
+    }
+    const alt = await alternateIp(failingHost, trace.remoteAddress);
+    if (!alt) throw err;
+    const first = { ...trace };
+    info.fromIp = trace.remoteAddress;
+    info.ip = alt;
+    info.reason = "ECONNRESET";
+    const second = { finalUrl: url.toString(), redirectCount: 0, remoteAddress: null, certSubject: null };
+    try {
+      const res = await requestFollowing(url, { ...ropts, pin: { host: failingHost, ip: alt } }, 0, second);
+      Object.assign(trace, second);
+      info.ok = true;
+      return res;
+    } catch (err2) {
+      info.ok = false;
+      info.error = describeError(err2).errorMessage;
+      Object.assign(trace, first);
+      throw err;
+    }
   }
 }
 function requestFollowing(url, opts, redirects = 0, trace) {
@@ -424,7 +550,8 @@ function requestFollowing(url, opts, redirects = 0, trace) {
         method: opts.method,
         headers,
         rejectUnauthorized: !opts.acceptSelfSigned,
-        timeout: opts.timeoutMs
+        timeout: opts.timeoutMs,
+        lookup: lookupFor(url, opts.pin)
       },
       (res) => {
         const chunks = [];
@@ -900,7 +1027,7 @@ function errorMessage(err) {
   return String(err);
 }
 
-// src/server.ts
+// ../../beacon-probe/src/server.ts
 var PORT = Number(process.env.PORT || 4080);
 var SECRET = process.env.PROBE_SECRET || "";
 var PROBE_ID = process.env.PROBE_ID || "probe";
